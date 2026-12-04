@@ -1,0 +1,6 @@
+{
+  "name": "fontmerge",
+  "identifier": "com.example.fontmerge",
+  "version": "0.1.0",
+  "out": "build"
+}
