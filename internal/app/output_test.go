@@ -375,3 +375,34 @@ func TestEffectiveFamilyFollowsInput(t *testing.T) {
 		t.Errorf("清空名称后 effectiveFamily = %q", got)
 	}
 }
+
+// TestMergePlansFollowsOTF 验证以 OTF 为字体1时输出计划使用 .otf。
+// 缺少示例字体时跳过。
+func TestMergePlansFollowsOTF(t *testing.T) {
+	basePath := `C:\Windows\Fonts\SourceHanSansSC-Regular.otf`
+	donorPath := `C:\Windows\Fonts\JetBrainsMonoNerdFont-Regular.ttf`
+	for _, p := range []string{basePath, donorPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Skip(err)
+		}
+	}
+	a := New()
+	a.base = loadedSlot(t, basePath)
+	a.donor = loadedSlot(t, donorPath)
+	a.pairs = a.matchedPairs(a.base.mergableFonts(), a.donor.mergableFonts())
+	if len(a.pairs) == 0 {
+		t.Fatal("示例字体没有可配对字型")
+	}
+	an, err := fontmerge.Analyze(a.pairs[0].Base, a.pairs[0].Donor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.analysis = an
+	a.outVars = map[string]bool{"all": true}
+	a.outVarsManual = true
+	for _, p := range a.mergePlans(t.TempDir()) {
+		if got := filepath.Ext(p.path); got != ".otf" {
+			t.Errorf("OTF 字体1的输出扩展名 = %q, want .otf", got)
+		}
+	}
+}

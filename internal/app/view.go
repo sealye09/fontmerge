@@ -140,7 +140,7 @@ func (a *App) emptySlot(c *ui.Context, th theme.Theme, slot *fontSlot) {
 	box := ui.Button(c, "").FillWidth().Height(theme.Space20).
 		Gap(theme.Space2).Radius(theme.RadiusLG).
 		Label("选择字体文件").Disabled(a.running).
-		Tooltip("TTF / TTC，可多选，可拖入文件")
+		Tooltip("TTF / TTC / OTF / OTC，可多选，可拖入文件")
 	box.Children(func() {
 		ui.Icon(c, appui.Plus()).Size(theme.Space5, theme.Space5).
 			TextColor(th.MutedForeground)

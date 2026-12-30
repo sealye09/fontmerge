@@ -27,6 +27,8 @@ type Options struct {
 	// Override 指定由字体2覆盖同名码位的分类。未覆盖的码位仍以字体1
 	// 为准；字体2缺少的码位保持字体1的映射。
 	Override map[Category]bool
+	// Format 指定输出轮廓格式；FormatAuto 跟随字体1（CFF→OTF，其余→TTF）。
+	Format   OutputFormat
 	Progress func(Progress)
 }
 
@@ -34,6 +36,7 @@ type Options struct {
 type Result struct {
 	Data           []byte
 	Family         string
+	Format         OutputFormat
 	AddedGlyphs    int
 	AddedChars     int
 	SkippedEmpty   int
@@ -44,7 +47,8 @@ type Result struct {
 }
 
 type newGlyph struct {
-	rec      []byte
+	rec      []byte // TrueType glyf 记录
+	cs       []byte // CFF charstring
 	adv      uint16
 	lsb      int16
 	xMin     int16
@@ -55,13 +59,27 @@ type newGlyph struct {
 	contours int
 }
 
-// Merge 把字体2的字形写入字体1，返回完整的 TTF。默认只用字体2补齐
-// 字体1缺少的码位；Options.Override 可让指定分类的字体2字形覆盖同名码位，
-// Options.BaseCategories 可把基础字体的部分分类从 cmap 中拆出。
+// glyphBox 是基础字体字形的包围盒；ok=false 表示空字形。
+type glyphBox struct {
+	xMin, yMin, xMax, yMax int16
+	ok                     bool
+}
+
+// Merge 把字体2的字形写入字体1，返回完整的 TTF 或 OTF。默认只用字体2
+// 补齐字体1缺少的码位；Options.Override 可让指定分类的字体2字形覆盖同名
+// 码位，Options.BaseCategories 可把基础字体的部分分类从 cmap 中拆出。
+// 输出格式由 Options.Format 决定，默认跟随字体1的轮廓类型。
 func Merge(opts Options) (*Result, error) {
 	base, donor := opts.Base, opts.Donor
 	if base == nil || donor == nil {
 		return nil, errors.New("请先选择字体1和字体2")
+	}
+	format := opts.Format
+	if format == FormatAuto {
+		format = base.DefaultOutputFormat()
+	}
+	if format != FormatTrueType && format != FormatCFF {
+		return nil, errors.New("未知的输出格式")
 	}
 	report := func(frac float64, stage string) {
 		if opts.Progress != nil {
@@ -103,22 +121,31 @@ func Merge(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("字体2 cmap: %w", err)
 	}
+	baseReader, err := newOutlineReader(base)
+	if err != nil {
+		return nil, fmt.Errorf("字体1轮廓: %w", err)
+	}
+	donorReader, err := newOutlineReader(donor)
+	if err != nil {
+		return nil, fmt.Errorf("字体2轮廓: %w", err)
+	}
 	baseAdv, baseLSB, err := base.metrics()
 	if err != nil {
 		return nil, err
 	}
-	baseLoca, err := base.loca()
-	if err != nil {
-		return nil, err
+	// 只有原样复制 glyf 时才需要 loca；其余情况都按轮廓重新编码。
+	var baseLoca []uint32
+	if base.outline() == outlineTrueType && format == FormatTrueType {
+		baseLoca, err = base.loca()
+		if err != nil {
+			return nil, err
+		}
 	}
 	donorAdv, _, err := donor.metrics()
 	if err != nil {
 		return nil, fmt.Errorf("字体2 hmtx: %w", err)
 	}
-	reader, err := newGlyphReader(donor)
-	if err != nil {
-		return nil, fmt.Errorf("字体2 glyf/loca: %w", err)
-	}
+	reader := donorReader
 	baseNum := len(baseAdv)
 	if baseNum > 0xFFFF {
 		return nil, errors.New("字体1字形数超过上限")
@@ -201,7 +228,13 @@ func Merge(opts Options) (*Result, error) {
 			continue
 		}
 		contours = scaleContours(contours, scale)
-		rec, xMin, yMin, xMax, yMax, err := encodeSimpleGlyph(contours)
+		var rec, cs []byte
+		xMin, yMin, xMax, yMax, hasBox := contoursBBox(contours)
+		if format == FormatTrueType {
+			rec, xMin, yMin, xMax, yMax, err = encodeSimpleGlyph(contours)
+		} else {
+			cs, err = encodeCFFGlyph(contours)
+		}
 		if err != nil {
 			skipped[c.gid] = true
 			warnings = append(warnings, fmt.Sprintf("字形 %d 编码失败，相关字符已跳过: %v", c.gid, err))
@@ -215,15 +248,17 @@ func Merge(opts Options) (*Result, error) {
 			adv = 0xFFFF
 		}
 		lsb := int16(0)
-		if rec != nil {
+		if hasBox {
 			lsb = xMin
 		}
 		id := len(newGlyphs)
-		newGlyphs = append(newGlyphs, newGlyph{
-			rec: rec, adv: uint16(adv), lsb: lsb,
+		g := newGlyph{
+			adv: uint16(adv), lsb: lsb,
 			xMin: xMin, yMin: yMin, xMax: xMax, yMax: yMax,
 			points: totalPts, contours: len(contours),
-		})
+			rec: rec, cs: cs,
+		}
+		newGlyphs = append(newGlyphs, g)
 		newID[c.gid] = id
 		addedMap[c.cp] = uint16(baseNum + id)
 		categoryCounts[CategoryOf(c.cp)]++
@@ -231,25 +266,107 @@ func Merge(opts Options) (*Result, error) {
 	}
 
 	report(0.82, "重建字体表")
-	// 拼接 glyf：基础字形原样保留（保留 hinting），补充字形追加在后。
-	baseGlyf := base.Table("glyf")
-	glyf := make([]byte, 0, len(baseGlyf)+len(addedMap)*512)
-	loca := make([]uint32, baseNum+len(newGlyphs)+1)
-	for gid := 0; gid < baseNum; gid++ {
-		loca[gid] = uint32(len(glyf))
-		start, end := int(baseLoca[gid]), int(baseLoca[gid+1])
-		if end > start {
-			glyf = append(glyf, baseGlyf[start:end]...)
-			for len(glyf)%4 != 0 {
-				glyf = append(glyf, 0)
+	// TrueType→TrueType 时原样保留基础字形的 hinting；其余组合都按轮廓
+	// 重新编码为目标格式。补充字形追加在后。
+	totalGlyphs := baseNum + len(newGlyphs)
+	var glyf []byte
+	var loca []uint32
+	var charStrings [][]byte
+	if format == FormatTrueType {
+		loca = make([]uint32, totalGlyphs+1)
+		glyf = make([]byte, 0, 64*1024+len(addedMap)*512)
+	} else {
+		charStrings = make([][]byte, totalGlyphs)
+	}
+	baseBoxes := make([]glyphBox, baseNum)
+	baseMaxPoints, baseMaxContours := 0, 0
+	copyBase := base.outline() == outlineTrueType && format == FormatTrueType
+	if copyBase {
+		if mp := base.Table("maxp"); len(mp) >= 32 {
+			baseMaxPoints = int(binary.BigEndian.Uint16(mp[6:]))
+			baseMaxContours = int(binary.BigEndian.Uint16(mp[8:]))
+		}
+	}
+	if copyBase {
+		baseGlyf := base.Table("glyf")
+		for gid := 0; gid < baseNum; gid++ {
+			loca[gid] = uint32(len(glyf))
+			start, end := int(baseLoca[gid]), int(baseLoca[gid+1])
+			if end > start {
+				glyf = appendAligned(glyf, baseGlyf[start:end])
+				if xMin, yMin, xMax, yMax, ok := base.glyphBBox(baseLoca, gid); ok {
+					baseBoxes[gid] = glyphBox{xMin, yMin, xMax, yMax, true}
+				}
 			}
+		}
+	} else {
+		stage := "转换 CFF 轮廓"
+		if format == FormatCFF && base.outline() == outlineTrueType {
+			stage = "生成 CFF 轮廓"
+		}
+		for gid := 0; gid < baseNum; gid++ {
+			if format == FormatTrueType {
+				loca[gid] = uint32(len(glyf))
+			}
+			if gid%512 == 0 {
+				report(0.82+0.1*float64(gid)/float64(max(1, baseNum)), stage)
+			}
+			contours, err := baseReader.contours(gid)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("字体1字形 %d 解析失败: %v", gid, err))
+				if format == FormatCFF {
+					charStrings[gid] = []byte{14}
+				}
+				continue
+			}
+			if format == FormatTrueType {
+				rec, xMin, yMin, xMax, yMax, err := encodeSimpleGlyph(contours)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("字体1字形 %d 编码失败: %v", gid, err))
+					continue
+				}
+				pts := 0
+				for _, ct := range contours {
+					pts += len(ct)
+				}
+				baseMaxPoints = max(baseMaxPoints, pts)
+				baseMaxContours = max(baseMaxContours, len(contours))
+				if rec != nil {
+					glyf = appendAligned(glyf, rec)
+					baseBoxes[gid] = glyphBox{xMin, yMin, xMax, yMax, true}
+				}
+				continue
+			}
+			cs, encErr := encodeCFFGlyph(contours)
+			if encErr != nil {
+				warnings = append(warnings, fmt.Sprintf("字体1字形 %d 编码失败: %v", gid, encErr))
+				cs = []byte{14}
+			}
+			charStrings[gid] = cs
+			if xMin, yMin, xMax, yMax, ok := contoursBBox(contours); ok {
+				baseBoxes[gid] = glyphBox{xMin, yMin, xMax, yMax, true}
+			}
+		}
+		switch {
+		case base.outline() == outlineCFF && format == FormatTrueType:
+			warnings = append(warnings, "字体1为 CFF 轮廓，输出已转换为 TrueType；原字形的 hinting 会丢失。")
+		case base.outline() == outlineTrueType && format == FormatCFF:
+			warnings = append(warnings, "输出为 CFF（OTF），字体1的 TrueType hinting 会丢失。")
+		default:
+			warnings = append(warnings, "字体1的 CFF 轮廓已重新编码，原字形的 hinting 会丢失。")
 		}
 	}
 	for i, g := range newGlyphs {
-		loca[baseNum+i] = uint32(len(glyf))
-		glyf = append(glyf, g.rec...)
+		if format == FormatTrueType {
+			loca[baseNum+i] = uint32(len(glyf))
+			glyf = append(glyf, g.rec...)
+		} else {
+			charStrings[baseNum+i] = g.cs
+		}
 	}
-	loca[baseNum+len(newGlyphs)] = uint32(len(glyf))
+	if format == FormatTrueType {
+		loca[totalGlyphs] = uint32(len(glyf))
+	}
 
 	// hmtx：基础字形补齐为每字形一项，再追加补充字形。
 	advs := make([]uint16, baseNum+len(newGlyphs))
@@ -260,7 +377,6 @@ func Merge(opts Options) (*Result, error) {
 		advs[baseNum+i] = g.adv
 		lsbs[baseNum+i] = g.lsb
 	}
-	totalGlyphs := len(advs)
 	hmtx := make([]byte, totalGlyphs*4)
 	for i := 0; i < totalGlyphs; i++ {
 		binary.BigEndian.PutUint16(hmtx[i*4:], advs[i])
@@ -273,22 +389,20 @@ func Merge(opts Options) (*Result, error) {
 	haveMetrics := false
 	bboxXMin, bboxYMin := int32(bh.xMin), int32(bh.yMin)
 	bboxXMax, bboxYMax := int32(bh.xMax), int32(bh.yMax)
-	var gxMin, gyMin, gxMax, gyMax int16
 	for gid := 0; gid < baseNum; gid++ {
-		xMin, yMin, xMax, yMax, ok := base.glyphBBox(baseLoca, gid)
-		if !ok {
+		b := baseBoxes[gid]
+		if !b.ok {
 			continue
 		}
-		gxMin, gyMin, gxMax, gyMax = xMin, yMin, xMax, yMax
-		updateStats(gid, advs, lsbs, gxMin, gyMin, gxMax, gyMax, &advanceMax,
+		updateStats(gid, advs, lsbs, b.xMin, b.yMin, b.xMax, b.yMax, &advanceMax,
 			&minLSB, &minRSB, &xMaxExtent, &haveMetrics)
-		bboxXMin = min(bboxXMin, int32(xMin))
-		bboxYMin = min(bboxYMin, int32(yMin))
-		bboxXMax = max(bboxXMax, int32(xMax))
-		bboxYMax = max(bboxYMax, int32(yMax))
+		bboxXMin = min(bboxXMin, int32(b.xMin))
+		bboxYMin = min(bboxYMin, int32(b.yMin))
+		bboxXMax = max(bboxXMax, int32(b.xMax))
+		bboxYMax = max(bboxYMax, int32(b.yMax))
 	}
 	for i, g := range newGlyphs {
-		if g.rec == nil {
+		if g.points == 0 { // 空白字形（如空格）不参与包围盒与侧边距统计
 			continue
 		}
 		gid := baseNum + i
@@ -325,7 +439,11 @@ func Merge(opts Options) (*Result, error) {
 		finalMap[cp] = gid
 	}
 
-	headTable, err := buildHead(base.Table("head"), int16(bboxXMin), int16(bboxYMin), int16(bboxXMax), int16(bboxYMax))
+	indexLocFormat := uint16(1)
+	if format == FormatCFF {
+		indexLocFormat = 0
+	}
+	headTable, err := buildHead(base.Table("head"), int16(bboxXMin), int16(bboxYMin), int16(bboxXMax), int16(bboxYMax), indexLocFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -334,18 +452,19 @@ func Merge(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxPoints, maxContours := 0, 0
-	if mp := base.Table("maxp"); len(mp) >= 32 {
-		maxPoints = int(binary.BigEndian.Uint16(mp[6:]))
-		maxContours = int(binary.BigEndian.Uint16(mp[8:]))
-	}
-	for _, g := range newGlyphs {
-		maxPoints = max(maxPoints, g.points)
-		maxContours = max(maxContours, g.contours)
-	}
-	maxpTable, err := buildMaxp(base.Table("maxp"), totalGlyphs, maxPoints, maxContours)
-	if err != nil {
-		return nil, err
+	var maxpTable []byte
+	if format == FormatCFF {
+		maxpTable = buildMaxpCFF(totalGlyphs)
+	} else {
+		maxPoints, maxContours := baseMaxPoints, baseMaxContours
+		for _, g := range newGlyphs {
+			maxPoints = max(maxPoints, g.points)
+			maxContours = max(maxContours, g.contours)
+		}
+		maxpTable, err = buildMaxp(base.Table("maxp"), totalGlyphs, maxPoints, maxContours)
+		if err != nil {
+			return nil, err
+		}
 	}
 	nameTable, err := buildName(base.names(), donor.names(), opts.Family)
 	if err != nil {
@@ -398,8 +517,18 @@ func Merge(opts Options) (*Result, error) {
 	tableMap["hhea"] = hheaTable
 	tableMap["maxp"] = maxpTable
 	tableMap["hmtx"] = hmtx
-	tableMap["loca"] = buildLoca(loca)
-	tableMap["glyf"] = glyf
+	if format == FormatCFF {
+		cffTable, err := buildCFFTable(int(bh.unitsPerEm),
+			[4]int16{int16(bboxXMin), int16(bboxYMin), int16(bboxXMax), int16(bboxYMax)},
+			outputPostScriptName(base.names(), opts.Family), charStrings)
+		if err != nil {
+			return nil, fmt.Errorf("生成 CFF 表失败: %w", err)
+		}
+		tableMap["CFF "] = cffTable
+	} else {
+		tableMap["loca"] = buildLoca(loca)
+		tableMap["glyf"] = glyf
+	}
 	tableMap["cmap"] = cmapTable
 	tableMap["name"] = nameTable
 	tableMap["post"] = buildPost(base.Table("post"))
@@ -431,7 +560,7 @@ func Merge(opts Options) (*Result, error) {
 		warnings = append(warnings, fmt.Sprintf("有 %d 个字符在字体2中没有可用的单色轮廓，已跳过。", skippedEmpty))
 	}
 	res := &Result{
-		Data: data, Family: opts.Family, AddedGlyphs: len(newGlyphs),
+		Data: data, Family: opts.Family, Format: format, AddedGlyphs: len(newGlyphs),
 		AddedChars: len(addedMap), SkippedEmpty: skippedEmpty,
 		CategoryCounts: categoryCounts, Warnings: warnings, Base: bi, Donor: di,
 	}
@@ -442,6 +571,8 @@ func Merge(opts Options) (*Result, error) {
 var dropTables = []string{
 	"DSIG", "hdmx", "LTSH", "VDMX", "vhea", "vmtx", "VORG",
 	"fvar", "gvar", "cvar", "avar", "MVAR", "HVAR", "VVAR", "STAT",
+	// 轮廓表按输出格式重新生成，基础字体的旧表全部丢弃。
+	"glyf", "loca", "CFF ", "CFF2",
 }
 
 // keepBaseCodepoint 按输出组合过滤基础字体的 cmap 映射。空格始终保留；
@@ -478,6 +609,15 @@ func updateStats(gid int, advs []uint16, lsbs []int16, xMin, yMin, xMax, yMax in
 	*minLSB = min(*minLSB, lsb)
 	*minRSB = min(*minRSB, adv-lsb-width)
 	*xMaxExtent = max(*xMaxExtent, lsb+width)
+}
+
+// appendAligned 追加一段字形记录并把 glyf 长度补齐到 4 字节。
+func appendAligned(dst, rec []byte) []byte {
+	dst = append(dst, rec...)
+	for len(dst)%4 != 0 {
+		dst = append(dst, 0)
+	}
+	return dst
 }
 
 func buildLoca(offs []uint32) []byte {

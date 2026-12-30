@@ -38,16 +38,18 @@ go run ./cmd/fontprobe --help   # 字体引擎诊断
     名称、族名、PostScript 名、文件名）；OS/2 留成默认 400/5 时以名称为准。
     同一字重有多种写法时保留 Regular、SemiBold 等标准名称，字型名缺少
     Italic 但其它来源表明倾斜时补上后缀。
-  - 合并以字型为单位批量执行，输出 `字体名 组合名-字型名.ttf`；单个字型失败不会
-    中断整批，错误列在结果区。输出文件夹默认是「文档/字体名」。
+  - 合并以字型为单位批量执行，输出 `字体名 组合名-字型名.ttf` 或 `.otf`
+    （跟随字体1的轮廓类型）；单个字型失败不会中断整批，错误列在结果区。
+    输出文件夹默认是「文档/字体名」。
   - 「输出」区可选择输出内容 `CJK`、`NF`、`CJK NF`：拆分同时作用于字体1
     与字体2——CJK 写除私有区图标外的全部内容，NF 只写私有区图标，
     CJK NF 写全部。每个组合使用独立字体族名（追加 `CJK`/`NF`/`CJK NF`），
-    文件名由「字体名 组合名-字型名.ttf」组成，所有文件写入输出文件夹根部。
+    文件名由「字体名 组合名-字型名.ttf/.otf」组成，所有文件写入输出文件夹根部。
     默认只选内容最全的单一组合，用户手动
     勾选后只剔除不可用组合。字体名称默认以占位提示显示，留空时使用建议
     名；输出文件夹默认随字体名称变化。预览按需从磁盘读取输出文件，不长期
-    保留全部字体数据。
+    保留全部字体数据。输入与输出都支持 OTF：CFF 字体作为字体1时默认输出
+    OTF，作为字体2时其轮廓会转换为二次曲线后合并。
   - 「字符模块」按分类列出西文、CJK、假名、韩文、希腊/西里尔、
     全角字符、半角字符、私有区图标与其它字符，每个模块单独选择合并方式：`仅字体1`、
     `字体1优先`（缺字用字体2）、`字体2优先`（缺字用字体1）或`仅字体2`。
@@ -63,6 +65,11 @@ go run ./cmd/fontprobe --help   # 字体引擎诊断
 - `internal/fontmerge` 是纯 Go 字体引擎，不依赖 UI：
   - `sfnt.go`：表目录、TTC、字体面、独立字体导出。
   - `glyph.go`：复合字形递归展开、坐标缩放、简单字形编解码。
+  - `outline.go`：按轮廓类型选择读取器，并定义输出格式（TTF/OTF）与扩展名。
+  - `cff.go`：CFF1 表解析与 Type 2 charstring 解释；三次曲线转为二次曲线，
+    支持 CID 字体的 FDArray/FDSelect。
+  - `cffwrite.go`：把二次轮廓编码成 Type 2 charstring，组装 CID-keyed
+    CFF1 表（OTF 输出）。
   - `cmap.go`：cmap 0/4/6/12 解析，format 4 + 12 构建。
   - `name.go`：name 表解码、重建与字体名净化；按 RIBBI 规则写 name ID
     1/2/16/17，保证同一字体的多个字型归为一族。
@@ -79,8 +86,13 @@ go run ./cmd/fontprobe --help   # 字体引擎诊断
 
 ## 字体引擎不变量
 
-- 只支持 TrueType `glyf`/`loca`；CFF、可变字体、彩色轮廓通过
-  `Info.Problem` 拒绝或降级。
+- 支持 TrueType `glyf`/`loca` 与 CFF1 轮廓；CFF2、可变字体与彩色轮廓
+  通过 `Info.Problem` 拒绝或降级。输出格式由 `Options.Format` 决定，
+  `FormatAuto` 跟随字体1：CFF→OTF，其余→TTF。
+- 跨格式输出会按轮廓重新编码：TrueType→CFF 会丢弃 hinting；CFF→TrueType
+  会把三次曲线转成二次曲线，同样丢弃 hinting。
+- CFF 输出为 CID-keyed、单一 FD、无局部子程序；字形坐标直接使用字体
+  单位，`FontMatrix` 按 `1/upem` 写入。
 - 默认只追加字体1缺少的码位；`Options.Override` 指定的分类允许字体2
   字形覆盖同名码位。
 - 字体2字形统一保持 donor GID 去重；同一 GID 的多个码位指向同一个新字形。
@@ -110,6 +122,8 @@ go run ./cmd/fontprobe --help   # 字体引擎诊断
 - `internal/fontmerge/style_test.go` 覆盖字重/字宽/倾斜推断（含文件名回退）、
   配对打分、同样式去重、私有区分类与合并，以及真实字体合并后每个字型
   保留名称。
+- `internal/fontmerge/cff_test.go` 自带合成 OTF/CFF 构造器，覆盖 CFF 轮廓
+  解析、CFF 作为字体1/字体2、TTF↔OTF 转换与 CFF 子集输出。
 - `internal/app/view_test.go` 用 `ui.NewTester` 做无头布局测试；真实字体测试在
   字体不存在时自动跳过。
 - `FONTMERGE_SHOTS=1 mise x -- go test ./internal/app -run Visual` 生成
@@ -117,7 +131,7 @@ go run ./cmd/fontprobe --help   # 字体引擎诊断
   `.tmp-ui-dark.png`、`.tmp-ui-result.png` 与 `.tmp-ui-specimen.png`。
 - `cmd/fontprobe` 可对真实字体执行 `info`、`tables`、`merge`、`subset`、
   `render`、`grid`、`dump`，是排查真实字体兼容性的首选工具。`subset` 用法：
-  `go run ./cmd/fontprobe subset <字体> <输出.ttf> [cjk|all|分类,分类] [族名]`。
+  `go run ./cmd/fontprobe subset <字体> <输出.ttf/.otf> [cjk|all|分类,分类] [族名]`。
 
 新增合并逻辑时，至少补一个合成字体测试；改编码/坐标逻辑时必须保留往返测试。
 

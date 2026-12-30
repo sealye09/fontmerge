@@ -8,7 +8,7 @@
 
 ## 功能
 
-- 选择字体1与字体2，支持 TTF/TTC 与多选：一次选中同一字体的全部
+- 选择字体1与字体2，支持 TTF/TTC/OTF/OTC 与多选：一次选中同一字体的全部
   字型文件，程序按 `OS/2` 字重、字宽与倾斜自动配对，无需逐个匹配。
   样式推断同时读取 `OS/2`、`head`、`post.italicAngle` 与名称表；`OS/2`
   留成默认值时回退到完整名称、族名、PostScript 名与文件名中的样式词，字型
@@ -101,14 +101,14 @@ mise x -- go run ./cmd/fontprobe subset \
 
 | 项目 | 支持情况 |
 | --- | --- |
-| 输入轮廓 | TrueType `glyf`/`loca`（TTF、TTC）；不支持 CFF/OTF/OTC |
+| 输入轮廓 | TrueType `glyf`/`loca` 与 CFF1（TTF/TTC/OTF/OTC）；不支持 CFF2 |
 | 可变字体 | 不支持 `fvar`/`gvar`，请先导出静态实例 |
-| 输出 | TrueType `.ttf`，每个字型一个文件，`post` 表写为 3.0 |
+| 输出 | 跟随字体1：CFF 字体输出 `.otf`，其余输出 `.ttf`；每个字型一个文件，`post` 表写为 3.0 |
 | 字符映射 | 读取 cmap 0/4/6/12；输出 format 4（BMP）与 format 12 |
 | 复合字形 | 递归展开为简单轮廓 |
-| 彩色字形 | 只保留单色 `glyf` 轮廓；没有轮廓的彩色字会被跳过 |
+| 彩色字形 | 只保留单色轮廓；没有轮廓的彩色字会被跳过 |
 | 字形上限 | 合并后总字形数不得超过 65535 |
-| Hinting | 字体1保留原 hinting；字体2字形的 hinting 会丢失 |
+| Hinting | 同格式且同为 TrueType 时字体1保留原 hinting；跨格式转换与字体2字形的 hinting 会丢失 |
 | OpenType 布局 | 字体1自带表原样保留；字体2字形的 GSUB/GPOS 特性不会一起合并 |
 
 字体2字形按 `字体1 UPM / 字体2 UPM` 缩放，例如 2048 UPM 的微软雅黑
@@ -131,6 +131,9 @@ internal/app/               界面状态、动作、视图与预览
 internal/fontmerge/         纯 Go 字体引擎
   sfnt.go                   表目录、TTC、字体面解析
   glyph.go                  简单/复合字形解码、缩放、重编码
+  outline.go                轮廓读取器与输出格式（TTF/OTF）
+  cff.go                    CFF1 解析与 Type 2 charstring 解释
+  cffwrite.go               二次轮廓编码为 Type 2 charstring、CFF 表构建
   cmap.go                   cmap 解析与构建
   name.go                   name 表解析与重建
   inspect.go                元数据、分类与可合并性检查
@@ -149,6 +152,6 @@ mise x -- go test ./...
 mise x -- go vet ./...
 ```
 
-字体引擎测试使用自包含的合成 TTF，并用 `golang.org/x/image/font/sfnt`
+字体引擎测试使用自包含的合成 TTF/OTF，并用 `golang.org/x/image/font/sfnt`
 校验产物。界面测试通过 `ui.NewTester` 做无头渲染；设置
 `FONTMERGE_SHOTS=1` 可在 `internal/app` 下生成界面截图。

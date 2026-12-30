@@ -900,10 +900,11 @@ func (a *App) mergePlans(dir string) []mergePlan {
 		style := a.baseLabel(m.Base)
 		for _, v := range variants {
 			family := baseFamily + " " + v.label
-			name := sanitizeFileName(family) + "-" + sanitizeFileName(style) + ".ttf"
-			stem := strings.TrimSuffix(name, ".ttf")
+			ext := m.Base.DefaultOutputFormat().Extension()
+			name := sanitizeFileName(family) + "-" + sanitizeFileName(style) + ext
+			stem := strings.TrimSuffix(name, ext)
 			for n := 2; used[strings.ToLower(name)]; n++ {
-				name = fmt.Sprintf("%s-%d.ttf", stem, n)
+				name = fmt.Sprintf("%s-%d%s", stem, n, ext)
 			}
 			used[strings.ToLower(name)] = true
 			plans = append(plans, mergePlan{

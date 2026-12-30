@@ -102,7 +102,7 @@ func buildName(base, donor familyNames, family string) ([]byte, error) {
 	if version == "" {
 		version = "Version 1.000"
 	}
-	ps := postScriptNameFor(family, sub)
+	ps := outputPostScriptName(base, family)
 	vals := []nameValue{
 		{0, copyright},
 		{1, legacyFamily},
@@ -280,4 +280,18 @@ func postScriptNameFor(family, sub string) string {
 		fam = strings.TrimRight(fam[:room], "-")
 	}
 	return fam + "-" + style
+}
+
+// outputPostScriptName 返回 buildName 写入 name ID 6 的 PostScript 名。
+// CFF 的 Name INDEX 也使用它，保证 OTF 的字体名与 name 表一致。
+func outputPostScriptName(base familyNames, family string) string {
+	sub := strings.TrimSpace(base.subfamily)
+	if sub == "" {
+		sub = "Regular"
+	}
+	family = strings.TrimSpace(family)
+	if family == "" {
+		family = "Merged Font"
+	}
+	return postScriptNameFor(family, sub)
 }

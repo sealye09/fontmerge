@@ -1,8 +1,8 @@
 // fontprobe 是开发期诊断工具：查看字体元数据，并试合并或提取两个字体。
 //
 //	go run ./cmd/fontprobe info <字体文件>
-//	go run ./cmd/fontprobe merge <基础字体> <补充字体> [输出.ttf]
-//	go run ./cmd/fontprobe subset <字体> <输出.ttf> [分类] [字体族名]
+//	go run ./cmd/fontprobe merge <基础字体> <补充字体> [输出.ttf/.otf]
+//	go run ./cmd/fontprobe subset <字体> <输出.ttf/.otf> [分类] [字体族名]
 package main
 
 import (
@@ -142,7 +142,7 @@ func main() {
 		}
 		fmt.Printf("\nadded glyphs=%d chars=%d size=%d warnings=%v\n",
 			res.AddedGlyphs, res.AddedChars, len(res.Data), res.Warnings)
-		out := "merged.ttf"
+		out := "merged" + res.Format.Extension()
 		if len(os.Args) > 4 {
 			out = os.Args[4]
 		}

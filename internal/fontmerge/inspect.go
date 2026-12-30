@@ -95,12 +95,12 @@ func (f *Font) Inspect() Info {
 	info.Variable = f.Has("fvar") || f.Has("gvar") || f.Has("CFF2")
 
 	switch {
+	case f.Has("CFF2"):
+		info.Problem = "暂不支持 CFF2 轮廓（可变字体），请使用 CFF 或 TrueType 字体"
 	case info.Variable:
 		info.Problem = "暂不支持可变字体（fvar/gvar），请使用静态实例"
-	case f.outline() == outlineCFF:
-		info.Problem = "暂不支持 CFF 轮廓（OTF/OTC），请使用 TrueType 字体（TTF/TTC）"
-	case f.outline() != outlineTrueType:
-		info.Problem = "未找到 glyf/loca 轮廓表，无法合并"
+	case f.outline() != outlineTrueType && f.outline() != outlineCFF:
+		info.Problem = "未找到 glyf/loca 或 CFF 轮廓表，无法合并"
 	default:
 		if _, err := f.head(); err != nil {
 			info.Problem = err.Error()
@@ -108,7 +108,7 @@ func (f *Font) Inspect() Info {
 			info.Problem = err.Error()
 		} else if _, _, err := f.metrics(); err != nil {
 			info.Problem = err.Error()
-		} else if _, err := f.loca(); err != nil {
+		} else if _, err := newOutlineReader(f); err != nil {
 			info.Problem = err.Error()
 		} else if _, err := f.parseCmap(); err != nil {
 			info.Problem = err.Error()

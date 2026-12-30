@@ -1,9 +1,9 @@
-// Package fontmerge 解析 TrueType 字体并合并字形集合：把补充字体中
-// 基础字体缺少的字符（以 glyf 轮廓为准）追加到基础字体，重建 cmap、
-// hmtx、loca、maxp、head、name 等表后输出独立的 TTF。
+// Package fontmerge 解析 TrueType / CFF 字体并合并字形集合：把补充字体中
+// 基础字体缺少的字符追加到基础字体，重建 cmap、hmtx、maxp、head、name
+// 等表后输出独立的 TTF 或 OTF。
 //
-// 仅支持 TrueType 轮廓（glyf/loca）。CFF/OTF 与可变字体需要整体转换，
-// 不在本包范围内，会返回可读的错误提示。
+// 轮廓支持 glyf/loca 与 CFF1；CFF2 属于可变字体范畴，会返回可读的错误
+// 提示。输入 OTF 时按轮廓重新编码为二次曲线，输出格式默认跟随字体1。
 package fontmerge
 
 import (
@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 )
 
 // Font 是单个字体面（TTC 中的一项或独立字体的全部表）。
@@ -25,6 +26,11 @@ type Font struct {
 	fileSize  int64
 	faceIndex int
 	faceCount int
+
+	// CFF 表解析结果惰性缓存；Font 可能被多个 goroutine 同时读取。
+	cffOnce sync.Once
+	cff     *cffFont
+	cffErr  error
 }
 
 // Tag 返回 4 字节表标签，例如 "glyf"、"name"。
@@ -33,9 +39,10 @@ func (f *Font) Table(tag string) []byte { return f.tables[tag] }
 // Chars 返回字体的 Unicode 字符映射，供界面统计或预览使用。
 func (f *Font) Chars() (Cmap, error) { return f.parseCmap() }
 
-// GlyphContours 返回指定字形的轮廓（复合字形已展开），主要用于调试。
+// GlyphContours 返回指定字形的轮廓（复合字形已展开；CFF 三次曲线已转为
+// 二次曲线），主要用于调试。
 func (f *Font) GlyphContours(gid int) (Contours, error) {
-	r, err := newGlyphReader(f)
+	r, err := newOutlineReader(f)
 	if err != nil {
 		return nil, err
 	}

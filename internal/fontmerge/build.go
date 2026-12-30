@@ -38,7 +38,14 @@ func buildSFNT(tables []outTable) ([]byte, error) {
 		total += align4(len(t.data))
 	}
 	out := make([]byte, total)
-	binary.BigEndian.PutUint32(out[0:], 0x00010000)
+	version := uint32(0x00010000)
+	for _, t := range tables {
+		if t.tag == "CFF " || t.tag == "CFF2" {
+			version = 0x4F54544F // OTTO
+			break
+		}
+	}
+	binary.BigEndian.PutUint32(out[0:], version)
 	binary.BigEndian.PutUint16(out[4:], uint16(n))
 	pow := 1
 	sel := 0
@@ -103,8 +110,9 @@ func checksum(b []byte) uint32 {
 // macEpoch 把 Unix 时间转换为 1904 年起的秒数（head 表时间格式）。
 func macEpoch(unix int64) int64 { return unix + 2082844800 }
 
-// buildHead 复制基础字体的 head 表并更新合并后的值。
-func buildHead(base []byte, xMin, yMin, xMax, yMax int16) ([]byte, error) {
+// buildHead 复制基础字体的 head 表并更新合并后的值。indexLocFormat 在
+// TrueType 输出时为 1（长 loca），CFF 输出时为 0。
+func buildHead(base []byte, xMin, yMin, xMax, yMax int16, indexLocFormat uint16) ([]byte, error) {
 	if len(base) < 54 {
 		return nil, errors.New("head 表不完整")
 	}
@@ -118,7 +126,7 @@ func buildHead(base []byte, xMin, yMin, xMax, yMax int16) ([]byte, error) {
 	binary.BigEndian.PutUint16(out[40:], uint16(xMax))
 	binary.BigEndian.PutUint16(out[42:], uint16(yMax))
 	binary.BigEndian.PutUint16(out[48:], 2) // fontDirectionHint：混合方向
-	binary.BigEndian.PutUint16(out[50:], 1) // indexToLocFormat：长格式
+	binary.BigEndian.PutUint16(out[50:], indexLocFormat)
 	binary.BigEndian.PutUint16(out[52:], 0)
 	return out, nil
 }
@@ -137,18 +145,32 @@ func buildHhea(base []byte, advanceMax uint16, minLSB, minRSB, xMaxExtent int16,
 	return out, nil
 }
 
-// buildMaxp 复制 maxp 并更新字形统计。
+// buildMaxp 复制 maxp 并更新字形统计。CFF 字体的 maxp 只有 0.5 版（6
+// 字节），输出 TrueType 时需要补成完整的 1.0 表。
 func buildMaxp(base []byte, numGlyphs, maxPoints, maxContours int) ([]byte, error) {
 	if len(base) < 6 {
 		return nil, errors.New("maxp 表不完整")
 	}
-	out := append([]byte(nil), base...)
-	binary.BigEndian.PutUint16(out[4:], uint16(numGlyphs))
-	if len(out) >= 32 {
-		binary.BigEndian.PutUint16(out[6:], uint16(clampU16(maxPoints)))
-		binary.BigEndian.PutUint16(out[8:], uint16(clampU16(maxContours)))
+	var out []byte
+	if len(base) >= 32 {
+		out = append([]byte(nil), base...)
+	} else {
+		out = make([]byte, 32)
+		binary.BigEndian.PutUint32(out[0:], 0x00010000)
+		binary.BigEndian.PutUint16(out[12:], 1) // maxZones
 	}
+	binary.BigEndian.PutUint16(out[4:], uint16(numGlyphs))
+	binary.BigEndian.PutUint16(out[6:], uint16(clampU16(maxPoints)))
+	binary.BigEndian.PutUint16(out[8:], uint16(clampU16(maxContours)))
 	return out, nil
+}
+
+// buildMaxpCFF 生成 CFF 字体使用的 maxp 0.5 表（只保留字形数）。
+func buildMaxpCFF(numGlyphs int) []byte {
+	out := make([]byte, 6)
+	binary.BigEndian.PutUint32(out[0:], 0x00005000)
+	binary.BigEndian.PutUint16(out[4:], uint16(numGlyphs))
+	return out
 }
 
 // buildPost 输出 post 3.0：不再携带字形名，避免名称表与合并后的字形

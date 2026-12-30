@@ -10,7 +10,9 @@ type SubsetOptions struct {
 	Source     *Font
 	Family     string
 	Categories map[Category]bool
-	Progress   func(Progress)
+	// Format 指定输出轮廓格式；FormatAuto 跟随源字体。
+	Format   OutputFormat
+	Progress func(Progress)
 }
 
 // Subset 从字体中提取指定分类的字符，生成只含这些字符的独立字体。
@@ -33,11 +35,16 @@ func Subset(opts SubsetOptions) (*Result, error) {
 	if family == "" {
 		family = info.Family + " CJK"
 	}
+	format := opts.Format
+	if format == FormatAuto {
+		format = src.DefaultOutputFormat()
+	}
 	res, err := Merge(Options{
 		Base:       base,
 		Donor:      src,
 		Family:     family,
 		Categories: opts.Categories,
+		Format:     format,
 		Progress:   opts.Progress,
 	})
 	if err != nil {
@@ -69,6 +76,13 @@ func subsetBase(src *Font) (*Font, error) {
 	maxp := append([]byte(nil), src.Table("maxp")...)
 	if len(maxp) < 6 {
 		return nil, errors.New("maxp 表不完整")
+	}
+	if len(maxp) < 32 {
+		// CFF 字体的 maxp 是 0.5 版；作为 TrueType 基础字体时必须补全。
+		tt := make([]byte, 32)
+		binary.BigEndian.PutUint32(tt[0:], 0x00010000)
+		binary.BigEndian.PutUint16(tt[12:], 1) // maxZones
+		maxp = tt
 	}
 	binary.BigEndian.PutUint16(maxp[4:], 2)
 
